@@ -497,8 +497,10 @@ class YT_DLP_GUI(ctk.CTk):
         subs = self.video_info.get("subtitles")
         if subs:
             langs = list(subs.keys())
-            self.sub_lang_menu_standalone.configure(values=langs, state="normal")
-            if langs: self.sub_lang_menu_standalone.set(langs[0])
+            # Añadir "Insertar Todos" al principio de la lista
+            values_with_all = ["[Insertar Todos]"] + langs
+            self.sub_lang_menu_standalone.configure(values=values_with_all, state="normal")
+            self.sub_lang_menu_standalone.set(values_with_all[0])  # Seleccionar "Insertar Todos" por defecto
         else:
             self.log_message("INFO: El video principal no tiene subtítulos internos.", "info")
             self.sub_lang_menu_standalone.configure(values=["-No disponibles-"], state="disabled")
@@ -767,9 +769,11 @@ class YT_DLP_GUI(ctk.CTk):
             return
 
         langs = list(sub_info["subtitles"].keys())
+        # Añadir "Insertar Todos" al principio de la lista
+        values_with_all = ["[Insertar Todos]"] + langs
         self.log_message(f"Subtítulos externos encontrados: {', '.join(langs)}", "success")
-        self.sub_lang_menu_external.configure(values=langs, state="normal")
-        if langs: self.sub_lang_menu_external.set(langs[0])
+        self.sub_lang_menu_external.configure(values=values_with_all, state="normal")
+        self.sub_lang_menu_external.set(values_with_all[0])  # Seleccionar "Insertar Todos" por defecto
 
     def _get_startup_info(self):
         if os.name == 'nt':
@@ -812,7 +816,11 @@ class YT_DLP_GUI(ctk.CTk):
                     lang = sub_info[1]
                     if lang:
                         base_name = os.path.splitext(os.path.basename(final_video_name))[0]
-                        output_srt = os.path.join(output_dir, f"{base_name}.{lang}.srt")
+                        # Si es "Insertar Todos", guardar con nombre especial
+                        if lang == "[Insertar Todos]":
+                            output_srt = os.path.join(output_dir, f"{base_name}.all_subs.srt")
+                        else:
+                            output_srt = os.path.join(output_dir, f"{base_name}.{lang}.srt")
                         shutil.copy(srt_file_to_use, output_srt)
                 self.log_message(f"Conservado .srt en: {output_srt}", "success")
             self.log_message(f"\n¡PROCESO COMPLETADO! Video guardado en:\n'{final_video_name}'", "success")
@@ -841,6 +849,10 @@ class YT_DLP_GUI(ctk.CTk):
                 self.log_message(f"Error al copiar subtítulo local: {e}", "error")
                 return None
         elif sub_lang:
+            # Verificar si se seleccionó "Insertar Todos"
+            if sub_lang == "[Insertar Todos]":
+                return self._process_all_subtitles(sub_type, sub_url_source, temp_srt_file)
+            
             self.log_message(f"\n--- Descargando subtítulos ({sub_type}: {sub_lang}) ---", "info")
             cmd = ["yt-dlp", "--skip-download", "--convert-subs", "srt", "--sub-langs", sub_lang]
             cmd.append("--write-auto-subs" if sub_type == "AUTOMATIC" else "--write-subs")
@@ -853,6 +865,92 @@ class YT_DLP_GUI(ctk.CTk):
             except Exception as e:
                 self.log_message(f"Fallo en descarga de subtítulos: {e}", "error")
                 return None
+        return None
+
+    def _process_all_subtitles(self, sub_type, sub_url_source, temp_srt_file):
+        """Descarga todos los subtítulos disponibles y los combina en un solo archivo"""
+        self.log_message(f"\n--- Descargando TODOS los subtítulos disponibles ---", "info")
+        
+        # Obtener información del video para listar todos los subtítulos disponibles
+        try:
+            command = ["yt-dlp", "--dump-json", sub_url_source]
+            result = subprocess.run(
+                command, capture_output=True, text=True, check=True,
+                encoding='utf-8', startupinfo=self._get_startup_info(), timeout=30
+            )
+            info = json.loads(result.stdout)
+            
+            # Obtener lista de idiomas de subtítulos disponibles
+            subs = info.get("subtitles", {})
+            if not subs:
+                self.log_message("No se encontraron subtítulos disponibles.", "warning")
+                return None
+            
+            langs = list(subs.keys())
+            self.log_message(f"Subtítulos disponibles: {', '.join(langs)}", "info")
+            
+            # Descargar todos los subtítulos
+            os.makedirs("temp_subs_dir", exist_ok=True)
+            cmd = ["yt-dlp", "--skip-download", "--convert-subs", "srt"]
+            
+            # Crear lista de idiomas separados por coma
+            langs_str = ",".join(langs)
+            cmd.extend(["--sub-langs", langs_str])
+            cmd.append("--write-auto-subs" if sub_type == "AUTOMATIC" else "--write-subs")
+            cmd.append(sub_url_source)
+            
+            self._run_command(cmd + ["-P", "temp_subs_dir"])
+            
+            # Combinar todos los archivos .srt descargados en uno solo
+            combined_srt = self._combine_all_srt_files(temp_srt_file, langs, "temp_subs_dir")
+            return combined_srt
+            
+        except Exception as e:
+            self.log_message(f"Fallo en descarga de todos los subtítulos: {e}", "error")
+            return None
+
+    def _combine_all_srt_files(self, temp_srt_file, langs, search_dir="."):
+        """Combina todos los archivos SRT descargados en un solo archivo"""
+        combined_content = []
+        
+        for lang in langs:
+            patterns = [f"*.{lang}*.srt", f"*.{lang.split('-')[0]}*.srt"]
+            srt_found = None
+            
+            for pattern in patterns:
+                full_pattern = os.path.join(search_dir, pattern)
+                possible_srt_files = glob.glob(full_pattern)
+                if possible_srt_files:
+                    possible_srt_files.sort(key=os.path.getmtime, reverse=True)
+                    srt_found = possible_srt_files[0]
+                    break
+            
+            if srt_found and os.path.exists(srt_found):
+                try:
+                    with open(srt_found, 'r', encoding='utf-8') as f:
+                        content = f.read()
+                        # Añadir encabezado indicando el idioma
+                        combined_content.append(f"### SUBTÍTULOS EN {lang.upper()} ###\n")
+                        combined_content.append(content)
+                        combined_content.append("\n\n")
+                except Exception as e:
+                    self.log_message(f"Error al leer archivo {srt_found}: {e}", "warning")
+        
+        if combined_content:
+            # Escribir contenido combinado en el archivo temporal
+            with open(temp_srt_file, 'w', encoding='utf-8') as f:
+                f.writelines(combined_content)
+            
+            # Limpiar directorio temporal
+            if search_dir != ".":
+                shutil.rmtree(search_dir, ignore_errors=True)
+            
+            self.log_message(f"Todos los subtítulos combinados ({len(langs)} idiomas)", "success")
+            return temp_srt_file
+        
+        self.log_message("No se pudieron combinar los subtítulos.", "warning")
+        if search_dir != ".":
+            shutil.rmtree(search_dir, ignore_errors=True)
         return None
 
     def _find_and_rename_srt_file(self, sub_lang, temp_srt_file, search_dir="."):
